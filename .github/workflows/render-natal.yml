@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - natal-2026
   workflow_dispatch:
 
 jobs:
