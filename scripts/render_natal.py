@@ -23,6 +23,7 @@ from PIL import Image
 ROOT_DIR = Path(__file__).resolve().parent.parent
 INPUT_VIDEO = ROOT_DIR / "assets" / "input_video.mp4"
 SANTA_ASSET = ROOT_DIR / "assets" / "santa_sleigh.png"
+FELIZ_NATAL_ASSET = ROOT_DIR / "assets" / "feliz_natal.png"
 OUTPUT_DIR = ROOT_DIR / "output"
 WORK_DIR = ROOT_DIR / "work"
 FINAL_OUTPUT = OUTPUT_DIR / "natal_2026_final.mp4"
@@ -233,7 +234,40 @@ def create_vignette(h: int, w: int, strength: float = 0.22) -> np.ndarray:
     return mask[:, :, None].astype(np.float32)
 
 
-def render_effects(enhanced_path: Path, composited_path: Path, santa_bgra: np.ndarray):
+def prepare_smoky_text(text_bgra: np.ndarray, frame_w: int, frame_h: int):
+    """Pré-calcula camadas nítida e esfumaçadas do texto 'Feliz Natal'."""
+    target_w = int(frame_w * 0.80)
+    th, tw = text_bgra.shape[:2]
+    target_h = max(2, int(round(th * (target_w / float(tw)))))
+    sharp = cv2.resize(text_bgra, (target_w, target_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    smoke_mid = cv2.GaussianBlur(sharp, (0, 0), sigmaX=10.0, sigmaY=10.0)
+    smoke_wide = cv2.GaussianBlur(sharp, (0, 0), sigmaX=26.0, sigmaY=26.0)
+
+    # Mapa de turbulência orgânica para efeito esfumaçado
+    yy = np.linspace(0.0, math.pi * 6.0, target_h)[:, None]
+    xx = np.linspace(0.0, math.pi * 12.0, target_w)[None, :]
+    noise = (
+        0.50
+        + 0.28 * np.sin(xx * 0.9 + yy * 1.1)
+        + 0.22 * np.cos(xx * 1.7 - yy * 1.4)
+    ).astype(np.float32)
+
+    x0 = (frame_w - target_w) // 2
+    y0 = int(frame_h * 0.27) - target_h // 2
+    return {
+        "sharp": sharp,
+        "smoke_mid": smoke_mid,
+        "smoke_wide": smoke_wide,
+        "noise": noise,
+        "x0": x0,
+        "y0": y0,
+        "w": target_w,
+        "h": target_h,
+    }
+
+
+def render_effects(enhanced_path: Path, composited_path: Path, santa_bgra: np.ndarray, text_bgra: np.ndarray):
     cap = cv2.VideoCapture(str(enhanced_path))
     if not cap.isOpened():
         raise RuntimeError(f"Não foi possível abrir {enhanced_path}")
@@ -248,6 +282,9 @@ def render_effects(enhanced_path: Path, composited_path: Path, santa_bgra: np.nd
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(composited_path), fourcc, fps, (w, h))
+
+    text_layers = prepare_smoky_text(text_bgra, w, h)
+    max_reveal_x = -200.0
 
     rng = random.Random(20261225)
 
@@ -335,28 +372,81 @@ def render_effects(enhanced_path: Path, composited_path: Path, santa_bgra: np.nd
                 cv2.line(star_layer, (sx, sy - arm), (sx, sy + arm), color, 1, cv2.LINE_AA)
         frame_f += star_layer * dark_sky[:, :, None] * 0.85
 
-        # 3. Papai Noel passando de trenó ao fundo + poeira mágica dourada
+        # Calcular posição do trenó neste frame (para sincronizar o texto atrás dele)
+        santa_pose = None
         if santa_start <= t <= santa_end:
             p = (t - santa_start) / (santa_end - santa_start)
-            # Curva suave de entrada/saída
             cx = int((-0.18 + 1.36 * p) * w)
-            # Arco gracioso subindo suavemente da altura da lua para o céu superior
             arc_y = (0.34 - 0.16 * p - 0.03 * math.sin(math.pi * p)) * h
             bob_y = 11.0 * math.sin(t * 2.4)
             cy = int(arc_y + bob_y)
-
-            # Escala diminui levemente conforme se afasta no céu
             santa_w = int(w * (0.38 - 0.10 * p))
-            # Inclinação suave acompanhando a subida
             angle = 7.5 - 3.5 * math.cos(math.pi * p)
-
-            # Opacidade com fade-in/out suave nas bordas
             edge_fade = min(p / 0.08, (1.0 - p) / 0.08, 1.0)
+            tail_x = cx - int(santa_w * 0.36)
+            tail_y = cy + int(santa_w * 0.06)
+            max_reveal_x = max(max_reveal_x, float(tail_x))
+            santa_pose = (cx, cy, santa_w, angle, edge_fade, tail_x, tail_y)
+        elif t > santa_end:
+            max_reveal_x = float(w + 300)
+
+        # 2.5 Texto "Feliz Natal" dourado, esfumaçado e brilhante se formando atrás do trenó
+        tx0, ty0 = text_layers["x0"], text_layers["y0"]
+        tw, th = text_layers["w"], text_layers["h"]
+        if max_reveal_x > tx0 - 40:
+            col_x = np.arange(tx0, tx0 + tw, dtype=np.float32)[None, :]
+            dist = max_reveal_x - col_x  # pixels após a passagem da traseira do trenó
+
+            # Curva de revelação suave (esfumaçada -> nítida)
+            reveal = np.clip((dist + 40.0) / 260.0, 0.0, 1.0)
+            solid_w = np.clip((dist - 50.0) / 200.0, 0.0, 1.0)
+            # Pico de névoa esfumaçada na frente de formação + aura contínua atrás
+            smoke_front = np.sin(np.clip(reveal, 0.0, 1.0) * math.pi) ** 0.75
+            smoke_w = np.clip(0.45 * solid_w + 0.95 * smoke_front, 0.0, 1.2)
+
+            # Turbulência animada da fumaça
+            shift = int((t * 36.0) % tw)
+            noise_anim = np.roll(text_layers["noise"], shift, axis=1)
+            smoke_mod = (0.65 + 0.65 * noise_anim) * smoke_w
+
+            # Cintilação suave após formado
+            shimmer = 0.92 + 0.08 * math.sin(t * 3.2)
+
+            # Combinar camadas esfumaçadas (aditivo brilhante) + texto dourado nítido
+            smoke_rgb = (
+                text_layers["smoke_wide"][:, :, :3] * (text_layers["smoke_wide"][:, :, 3:4] / 255.0) * 0.75
+                + text_layers["smoke_mid"][:, :, :3] * (text_layers["smoke_mid"][:, :, 3:4] / 255.0) * 0.85
+            ) * smoke_mod[:, :, None] * shimmer
+
+            roi = frame_f[ty0:ty0 + th, tx0:tx0 + tw]
+            # Soma luminosa da fumaça dourada sobre o céu
+            roi = roi + smoke_rgb
+
+            # Composição alfa do texto nítido conforme se condensa
+            sharp_alpha = (text_layers["sharp"][:, :, 3:4] / 255.0) * solid_w[:, :, None] * 0.94 * shimmer
+            sharp_rgb = text_layers["sharp"][:, :, :3]
+            roi = sharp_rgb * sharp_alpha + roi * (1.0 - sharp_alpha)
+            frame_f[ty0:ty0 + th, tx0:tx0 + tw] = np.clip(roi, 0.0, 255.0)
+
+            # Emitir faíscas extras na frente ativa onde o texto está se formando
+            if santa_pose is not None and tx0 <= max_reveal_x <= tx0 + tw:
+                for _ in range(4):
+                    stardust.append({
+                        "x": max_reveal_x + rng.uniform(-24, 18),
+                        "y": ty0 + th * 0.5 + rng.uniform(-th * 0.35, th * 0.35),
+                        "vx": rng.uniform(-28, 12),
+                        "vy": rng.uniform(-16, 18),
+                        "life": rng.uniform(0.5, 1.0),
+                        "age": 0.0,
+                        "size": rng.uniform(1.6, 3.4),
+                        "sparkle": rng.random() < 0.4,
+                    })
+
+        # 3. Papai Noel passando de trenó ao fundo + poeira mágica dourada
+        if santa_pose is not None:
+            cx, cy, santa_w, angle, edge_fade, tail_x, tail_y = santa_pose
             santa_sprite = rotate_and_scale_bgra(santa_bgra, santa_w, angle)
 
-            # Halos de poeira mágica saindo da traseira do trenó
-            tail_x = cx - int(santa_w * 0.38)
-            tail_y = cy + int(santa_w * 0.06)
             for _ in range(7):
                 stardust.append({
                     "x": tail_x + rng.uniform(-14, 14),
@@ -369,7 +459,7 @@ def render_effects(enhanced_path: Path, composited_path: Path, santa_bgra: np.nd
                     "sparkle": rng.random() < 0.25,
                 })
 
-            # Compor Papai Noel sobre o céu
+            # Compor Papai Noel na frente do texto que se forma atrás dele
             frame_u8 = np.clip(frame_f, 0, 255).astype(np.uint8)
             alpha_blend(frame_u8, santa_sprite, cx, cy, opacity=0.92 * edge_fade)
             frame_f = frame_u8.astype(np.float32)
@@ -489,6 +579,9 @@ def main():
     if not SANTA_ASSET.exists():
         print(f"Erro: asset do Papai Noel não encontrado em {SANTA_ASSET}", file=sys.stderr)
         sys.exit(1)
+    if not FELIZ_NATAL_ASSET.exists():
+        print(f"Erro: asset de texto não encontrado em {FELIZ_NATAL_ASSET}", file=sys.stderr)
+        sys.exit(1)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
@@ -506,9 +599,10 @@ def main():
     print("[2/4] Gerando trilha sonora sutil de sinos natalinos...", flush=True)
     generate_christmas_audio(christmas_wav, meta["duration"])
 
-    print("[3/4] Aplicando Papai Noel no trenó, poeira dourada, estrelas, neve e brilho...", flush=True)
+    print("[3/4] Aplicando Papai Noel no trenó, texto 'Feliz Natal', poeira dourada, estrelas, neve e brilho...", flush=True)
     santa_bgra = load_santa_sprite(SANTA_ASSET)
-    render_effects(enhanced_path, composited_path, santa_bgra)
+    text_bgra = load_santa_sprite(FELIZ_NATAL_ASSET)
+    render_effects(enhanced_path, composited_path, santa_bgra, text_bgra)
 
     print("[4/4] Codificando MP4 final de alta qualidade...", flush=True)
     mux_final_video(composited_path, INPUT_VIDEO, christmas_wav, FINAL_OUTPUT, meta["has_audio"])
