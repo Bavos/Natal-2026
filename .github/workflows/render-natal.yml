@@ -1,0 +1,44 @@
+name: Renderizar Vídeo Natal 2026 (MP4)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  render:
+    name: Renderizar Natal 2026 MP4
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Instalar FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências Python
+        run: |
+          python -m pip install --upgrade pip
+          pip install opencv-python-headless numpy pillow
+
+      - name: Renderizar vídeo com melhorias, Papai Noel e efeitos
+        run: |
+          python scripts/render_natal.py
+
+      - name: Enviar MP4 renderizado como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: natal-2026-mp4
+          path: output/natal_2026_final.mp4
+          retention-days: 30
+          if-no-files-found: error
